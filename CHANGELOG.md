@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `:external` query option and `Ch.ExternalTable` to send [external data](https://clickhouse.com/docs/engines/table-engines/special/external-data) with queries, e.g. to filter by millions of ids.
+
 ## 0.8.3 (2026-05-12)
 
 - use DBConnection v2.10 https://github.com/plausible/ch/pull/339
