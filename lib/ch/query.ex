@@ -11,14 +11,16 @@ defmodule Ch.Query do
     * `:command` - The detected or enforced SQL command type (e.g., `:select`, `:insert`).
     * `:encode` - Whether to encode parameters (defaults to `true`).
     * `:decode` - Whether to decode the response (defaults to `true`).
-    * `:multipart` - Whether to use `multipart/form-data` for the request (defaults to `false`).
+    * `:multipart` - Whether to use `multipart/form-data` for the request (`nil` when omitted,
+      `true` when enabled, `false` when explicitly disabled). Queries with `Ch.ExternalTable`
+      parameters automatically use multipart unless `multipart: false`.
   """
   @type t :: %__MODULE__{
           statement: iodata,
           command: command,
           encode: boolean,
           decode: boolean,
-          multipart: boolean
+          multipart: boolean | nil
         }
 
   @doc false
@@ -27,7 +29,7 @@ defmodule Ch.Query do
     command = Keyword.get(opts, :command) || extract_command(statement)
     encode = Keyword.get(opts, :encode, true)
     decode = Keyword.get(opts, :decode, true)
-    multipart = Keyword.get(opts, :multipart, false)
+    multipart = Keyword.get(opts, :multipart)
 
     %__MODULE__{
       statement: statement,
@@ -104,7 +106,7 @@ end
 
 defimpl DBConnection.Query, for: Ch.Query do
   @dialyzer :no_improper_lists
-  alias Ch.{Query, Result, RowBinary}
+  alias Ch.{ExternalTable, Query, Result, RowBinary}
 
   @spec parse(Query.t(), [Ch.query_option()]) :: Query.t()
   def parse(query, _opts), do: query
@@ -116,6 +118,7 @@ defimpl DBConnection.Query, for: Ch.Query do
   @spec encode(Query.t(), {:stream, term}, [Ch.query_option()]) ::
           {:stream, {[{String.t(), String.t()}], Mint.Types.headers(), iodata}}
   def encode(query, {:stream, params}, opts) do
+    ensure_no_external!(params)
     {:stream, encode(query, params, opts)}
   end
 
@@ -142,7 +145,7 @@ defimpl DBConnection.Query, for: Ch.Query do
     {_query_params = [], headers(opts), body}
   end
 
-  def encode(%Query{command: :insert, statement: statement}, params, opts) do
+  def encode(%Query{command: :insert, statement: statement} = query, params, opts) do
     cond do
       names = Keyword.get(opts, :names) ->
         types = Keyword.fetch!(opts, :types)
@@ -155,12 +158,60 @@ defimpl DBConnection.Query, for: Ch.Query do
         data = RowBinary.encode_rows(params, types)
         {_query_params = [], headers(opts), [statement, ?\n | data]}
 
+      # e.g. INSERT ... SELECT from an external table
+      has_external_param?(params) ->
+        encode_multipart(query, params, opts)
+
       true ->
         {query_params(params), headers(opts), statement}
     end
   end
 
-  def encode(%Query{multipart: true, statement: statement}, params, opts) do
+  def encode(%Query{multipart: true} = query, params, opts) do
+    encode_multipart(query, params, opts)
+  end
+
+  def encode(%Query{statement: statement} = query, params, opts) do
+    if has_external_param?(params) do
+      encode_multipart(query, params, opts)
+    else
+      types = Keyword.get(opts, :types)
+      default_format = if types, do: "RowBinary", else: "RowBinaryWithNamesAndTypes"
+      format = Keyword.get(opts, :format) || default_format
+      {query_params(params), [{"x-clickhouse-format", format} | headers(opts)], statement}
+    end
+  end
+
+  # The request body is either the streamed INSERT data or the multipart form with external tables.
+  defp ensure_no_external!(params) do
+    if has_external_param?(params) do
+      raise ArgumentError,
+            "external tables can't be sent with INSERT data, " <>
+              "use INSERT ... SELECT from an external table instead"
+    end
+
+    :ok
+  end
+
+  defp has_external_param?(params) when is_list(params) do
+    Enum.any?(params, &is_struct(&1, ExternalTable))
+  end
+
+  defp has_external_param?(params) when is_map(params) do
+    Enum.any?(params, fn {_k, v} -> is_struct(v, ExternalTable) end)
+  end
+
+  defp has_external_param?(_params), do: false
+
+  defp encode_multipart(%Query{statement: statement, multipart: multipart_opt}, params, opts) do
+    {params, tables} = resolve_external_tables(params)
+
+    if tables != [] and (multipart_opt == false or Keyword.get(opts, :multipart) == false) do
+      raise ArgumentError,
+            "external tables are sent in a multipart/form-data body " <>
+              "and can't be used with `multipart: false`"
+    end
+
     types = Keyword.get(opts, :types)
     default_format = if types, do: "RowBinary", else: "RowBinaryWithNamesAndTypes"
     format = Keyword.get(opts, :format) || default_format
@@ -170,17 +221,61 @@ defimpl DBConnection.Query, for: Ch.Query do
     enc_boundary = "--#{boundary}\r\n"
     multipart = multipart_params(params, enc_boundary)
     multipart = add_multipart_part(multipart, "query", statement, enc_boundary)
-    multipart = [multipart | "--#{boundary}--\r\n"]
+    multipart = multipart_external(tables, enc_boundary, multipart, "--#{boundary}--\r\n")
 
-    {_no_query_params = [],
-     [{"x-clickhouse-format", format}, {"content-type", content_type} | headers(opts)], multipart}
+    headers = [{"x-clickhouse-format", format}, {"content-type", content_type} | headers(opts)]
+    query_params = Enum.flat_map(tables, &ExternalTable.query_params/1)
+
+    {query_params, headers, multipart}
   end
 
-  def encode(%Query{statement: statement}, params, opts) do
-    types = Keyword.get(opts, :types)
-    default_format = if types, do: "RowBinary", else: "RowBinaryWithNamesAndTypes"
-    format = Keyword.get(opts, :format) || default_format
-    {query_params(params), [{"x-clickhouse-format", format} | headers(opts)], statement}
+  # Extracts external tables from `params`, replacing each `%ExternalTable{}` with its table name
+  # for ClickHouse's `{...:Identifier}`. Reused identical tables are sent once; different tables
+  # sharing a name raise.
+  defp resolve_external_tables(params) do
+    {params, {tables_rev, _by_name}} = resolve_param_tables(params, {[], %{}})
+    {params, Enum.reverse(tables_rev)}
+  end
+
+  defp resolve_param_tables(params, state) when is_list(params) do
+    Enum.map_reduce(params, state, fn value, state ->
+      case ExternalTable.fetch_name(value) do
+        {:ok, name} -> {name, register_table(value, state)}
+        :error -> {value, state}
+      end
+    end)
+  end
+
+  defp resolve_param_tables(params, state) when is_map(params) do
+    {pairs, state} =
+      Enum.map_reduce(params, state, fn {key, value} = pair, state ->
+        case ExternalTable.fetch_name(value) do
+          {:ok, name} -> {{key, name}, register_table(value, state)}
+          :error -> {pair, state}
+        end
+      end)
+
+    {Map.new(pairs), state}
+  end
+
+  defp register_table(table, {tables_rev, by_name} = state) do
+    {:ok, name} = ExternalTable.fetch_name(table)
+
+    case Map.fetch(by_name, name) do
+      {:ok, ^table} ->
+        state
+
+      {:ok, _other} ->
+        raise ArgumentError, "duplicate external table name #{inspect(name)}"
+
+      :error ->
+        {[table | tables_rev], Map.put(by_name, name, table)}
+    end
+  end
+
+  defp multipart_external(tables, boundary, multipart, closing) do
+    parts = Enum.map(tables, &ExternalTable.multipart_part(&1, boundary))
+    [multipart, parts | closing]
   end
 
   defp multipart_params(params, boundary) when is_map(params) do
@@ -195,7 +290,7 @@ defimpl DBConnection.Query, for: Ch.Query do
     acc =
       add_multipart_part(
         acc,
-        "param_" <> URI.encode_www_form(name),
+        "param_" <> URI.encode_www_form(to_string(name)),
         encode_param(value),
         boundary
       )
